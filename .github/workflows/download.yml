@@ -1,0 +1,63 @@
+name: Refresh Vigil download
+on:
+  release:
+    types: [published, edited, released, unpublished, deleted]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+concurrency:
+  group: vigil-readme
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Link the latest stable Mac download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api "$repo/contents/README.md?ref=main" > readme.json
+          gh api --paginate --slurp "$repo/releases?per_page=100" > releases.json
+          if jq -e 'any(.[][]; (.draft or .prerelease) | not)' releases.json >/dev/null; then
+            gh api "$repo/releases/latest" > latest.json
+          else
+            echo null > latest.json
+          fi
+          python3 - <<'PY'
+          import base64, json, os, pathlib, re
+          repo = os.environ["GITHUB_REPOSITORY"]
+          base = f"https://github.com/{repo}/releases"
+          record = json.loads(pathlib.Path("readme.json").read_text())
+          readme = base64.b64decode(record["content"]).decode()
+          release = json.loads(pathlib.Path("latest.json").read_text())
+          link = f"**Coming soon** · [Visit Releases for the first macOS download]({base})"
+          if release is not None:
+              tag = release["tag_name"]
+              match = re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+)-b([1-9][0-9]*)", tag)
+              if not match or release["draft"] or release["prerelease"]:
+                  raise SystemExit("Unexpected release")
+              version, build = match.groups()
+              name = f"Vigil-{version}-b{build}.zip"
+              url = f"{base}/download/{tag}/{name}"
+              if not any(asset["name"] == name and asset["state"] == "uploaded"
+                         and asset["size"] > 0 and asset["browser_download_url"] == url
+                         for asset in release["assets"]):
+                  raise SystemExit("Expected universal ZIP missing or incomplete")
+              link = f"**[Download Vigil {version} for macOS]({url})** · Build {build} · [Release notes]({base}/tag/{tag})"
+          start, end = "<!-- vigil-download:start -->", "<!-- vigil-download:end -->"
+          if readme.count(start) != 1 or readme.count(end) != 1 or readme.index(start) >= readme.index(end):
+              raise SystemExit("Invalid README markers")
+          updated = readme.split(start)[0] + start + "\n" + link + "\n" + end + readme.split(end)[1]
+          if updated != readme:
+              payload = dict(branch="main", message="Refresh Vigil download link", sha=record["sha"],
+                             content=base64.b64encode(updated.encode()).decode())
+              pathlib.Path("change.json").write_text(json.dumps(payload))
+          PY
+          if [[ -f change.json ]]; then
+            gh api --method PUT "$repo/contents/README.md" --input change.json --silent
+          fi
